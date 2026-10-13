@@ -293,6 +293,46 @@ impl<T> PoolGuard<T> {
     }
 }
 
+impl<T: Send + 'static> PoolGuard<T> {
+    /// Run `f` with the item on tokio's blocking pool and check the item back
+    /// in *inside* the blocking task, panic or not.
+    ///
+    /// The returned future may be dropped at any point without losing the
+    /// item: axum drops a handler future when the client disconnects, and a
+    /// checkin placed after `.await` in the handler would never run — every
+    /// such disconnect used to leak one slot until the pool served nobody
+    /// (requests then wait `pool_checkout_timeout_secs` and `/health` stays
+    /// green). The blocking task runs to completion on its own.
+    pub async fn run_blocking<R, F>(self, f: F) -> Result<R, BlockingTaskError>
+    where
+        R: Send + 'static,
+        F: FnOnce(&mut T) -> R + Send + 'static,
+    {
+        let (mut item, reservation) = self.into_owned();
+        let joined = tokio::task::spawn_blocking(move || {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut item)));
+            reservation.checkin(item);
+            r
+        })
+        .await;
+        match joined {
+            Ok(Ok(r)) => Ok(r),
+            Ok(Err(_panic)) => Err(BlockingTaskError::Panicked),
+            Err(e) => Err(BlockingTaskError::Join(e)),
+        }
+    }
+}
+
+/// Why [`PoolGuard::run_blocking`] produced no result.
+#[derive(Debug)]
+pub enum BlockingTaskError {
+    /// The closure panicked; the item was recovered and checked in.
+    Panicked,
+    /// The blocking task did not run to completion (runtime shutdown before
+    /// it started). The item is lost; the pool degrades by one slot.
+    Join(tokio::task::JoinError),
+}
+
 impl<T> Deref for PoolGuard<T> {
     type Target = T;
 
@@ -1742,6 +1782,68 @@ mod tests {
         // After the blocking task returns the item, the pool is full again.
         assert_eq!(pool.available(), 1);
         assert_eq!(item, "triplet");
+    }
+
+    #[tokio::test]
+    async fn test_run_blocking_returns_item_when_caller_stops_waiting() {
+        // axum drops the handler future when the client disconnects
+        // mid-inference. The item must still come back once the blocking
+        // work finishes; a checkin after `.await` leaked one slot per
+        // disconnect until checkout hung for everyone.
+        let pool = std::sync::Arc::new(Pool::new(vec![7u32]));
+        let guard = pool.checkout().await.expect("checkout");
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+
+        let caller = tokio::spawn(guard.run_blocking(move |item| {
+            let _ = started_tx.send(());
+            release_rx.recv().expect("release");
+            *item
+        }));
+        started_rx.await.expect("blocking task started");
+
+        // Client disconnect: the awaiting future is dropped mid-work.
+        caller.abort();
+        assert!(caller.await.expect_err("aborted").is_cancelled());
+        assert_eq!(pool.available(), 0, "item is still in use");
+
+        release_tx.send(()).expect("release");
+        let item = tokio::time::timeout(std::time::Duration::from_secs(5), pool.checkout())
+            .await
+            .expect("slot leaked: checkout never resolved")
+            .expect("checkout");
+        assert_eq!(*item, 7);
+    }
+
+    #[tokio::test]
+    async fn test_run_blocking_returns_item_after_panic() {
+        let pool = Pool::new(vec![1u32]);
+        let guard = pool.checkout().await.expect("checkout");
+
+        let result = guard
+            .run_blocking(|_item| -> u32 { panic!("synthetic inference panic") })
+            .await;
+
+        assert!(matches!(result, Err(BlockingTaskError::Panicked)));
+        assert_eq!(pool.available(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_run_blocking_passes_result_and_mutations() {
+        let pool = Pool::new(vec![1u32]);
+        let guard = pool.checkout().await.expect("checkout");
+
+        let result = guard
+            .run_blocking(|item| {
+                *item += 1;
+                *item * 10
+            })
+            .await
+            .expect("run");
+
+        assert_eq!(result, 20);
+        let item = pool.checkout().await.expect("checkout");
+        assert_eq!(*item, 2, "mutations made inside the closure are kept");
     }
 
     #[tokio::test]

@@ -499,6 +499,52 @@ async fn test_sse_midstream_disconnect() {
     let _ = shutdown.send(());
 }
 
+// ---------------------------------------------------------------------------
+// 9. Client gives up mid-inference on /v1/transcribe — pool must not leak
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore]
+async fn test_transcribe_disconnect_mid_inference_keeps_pool() {
+    // Every client that gave up mid-inference used to cost the pool one slot
+    // for good: after pool-size such disconnects each request waited out
+    // pool_checkout_timeout_secs and failed, while /health stayed green.
+    let (port, shutdown) = common::start_server(&common::model_dir()).await;
+    let url = format!("http://127.0.0.1:{port}/v1/transcribe");
+    let long_wav = common::generate_wav(60, 16000);
+
+    // More disconnects than the pool has slots.
+    for _ in 0..8 {
+        let result = reqwest::Client::new()
+            .post(&url)
+            .body(long_wav.clone())
+            .timeout(Duration::from_millis(300))
+            .send()
+            .await;
+        assert!(
+            result.is_err(),
+            "60 s of audio must not finish in 300 ms — the disconnect has to land mid-inference"
+        );
+    }
+
+    // The abandoned inferences finish and hand their slots back well within
+    // the default 30 s checkout timeout.
+    let resp = reqwest::Client::new()
+        .post(&url)
+        .body(common::generate_wav(2, 16000))
+        .timeout(Duration::from_secs(60))
+        .send()
+        .await
+        .expect("POST /v1/transcribe after disconnects failed");
+    assert_eq!(
+        resp.status(),
+        200,
+        "pool slots were lost to disconnected clients"
+    );
+
+    let _ = shutdown.send(());
+}
+
 // The v0.9.0-rc.1 zero-copy REST decode path (V1-05) used to carry a
 // Linux-only VmRSS budget test here. It asserted that
 // `RSS_after - RSS_before < wav.len() * 3 + 40 MiB` after POSTing a 300 s

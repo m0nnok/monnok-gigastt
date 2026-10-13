@@ -14,7 +14,7 @@ use std::sync::Arc;
 use super::metrics::MetricsRegistry;
 use super::{RuntimeLimits, pool_retry_after_ms, pool_retry_after_secs};
 use crate::error::GigasttError;
-use crate::inference::Engine;
+use crate::inference::{BlockingTaskError, Engine};
 
 const OPENAPI_YAML: &str = include_str!("../../docs/openapi.yaml");
 
@@ -323,8 +323,7 @@ pub async fn transcribe(
     }
 
     // Checkout a session triplet from the pool (blocks if none available).
-    // The guard's lifetime is stripped via `into_owned` so the triplet can
-    // travel through `spawn_blocking`; the reservation handles checkin.
+    // `run_blocking` below returns it to the pool from the blocking task.
     let checkout_start = std::time::Instant::now();
     let guard = match tokio::time::timeout(
         std::time::Duration::from_secs(state.limits.pool_checkout_timeout_secs),
@@ -353,7 +352,6 @@ pub async fn transcribe(
             checkout_start.elapsed().as_secs_f64(),
         );
     }
-    let (triplet, reservation) = guard.into_owned();
 
     let engine = state.engine.clone();
     let max_audio_duration_s = state.limits.max_audio_duration_s;
@@ -362,34 +360,22 @@ pub async fn transcribe(
     ));
 
     let inference_start = std::time::Instant::now();
-    let result = tokio::task::spawn_blocking(move || {
-        let mut triplet = triplet;
-        // catch_unwind ensures triplet is returned to pool even on panic
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    // The triplet goes back to the pool inside the blocking task (panic
+    // included), so a client that disconnects mid-inference — axum then
+    // drops this future — no longer leaks a pool slot.
+    let result = guard
+        .run_blocking(move |triplet| {
             // `body` is an `axum::body::Bytes` (re-export of `bytes::Bytes`):
             // `clone()` is a refcount bump, not a data copy, so the decode
             // path shares the original upload buffer.
             engine.transcribe_bytes_shared_with_limits(
                 body,
-                &mut triplet,
+                triplet,
                 max_audio_duration_s,
                 deadline,
             )
-        }));
-        match r {
-            Ok(inference_result) => (inference_result, triplet),
-            Err(_) => {
-                tracing::error!("Panic in REST transcribe — triplet recovered");
-                (
-                    Err(crate::error::GigasttError::Inference {
-                        source: anyhow::anyhow!("Inference thread panicked").into(),
-                    }),
-                    triplet,
-                )
-            }
-        }
-    })
-    .await;
+        })
+        .await;
     if let Some(ref reg) = state.metrics_registry {
         reg.histogram_record(
             "gigastt_inference_duration_seconds",
@@ -399,8 +385,7 @@ pub async fn transcribe(
     }
 
     match result {
-        Ok((Ok(result), triplet)) => {
-            reservation.checkin(triplet);
+        Ok(Ok(result)) => {
             if let Some(ref reg) = state.metrics_registry {
                 reg.histogram_record("gigastt_audio_duration_seconds", vec![], result.duration_s);
             }
@@ -419,15 +404,19 @@ pub async fn transcribe(
                 duration: result.duration_s,
             }))
         }
-        Ok((Err(e), triplet)) => {
-            reservation.checkin(triplet);
+        Ok(Err(e)) => {
             tracing::error!("Transcription error: {e:#}");
             Err(api_engine_error(&e))
         }
-        Err(e) => {
+        Err(BlockingTaskError::Panicked) => {
+            tracing::error!("Panic in REST transcribe — triplet recovered");
+            Err(api_engine_error(&crate::error::GigasttError::Inference {
+                source: anyhow::anyhow!("Inference thread panicked").into(),
+            }))
+        }
+        Err(BlockingTaskError::Join(e)) => {
             // spawn_blocking task itself failed (e.g., runtime shutdown).
-            // Triplet is lost in this branch; reservation is dropped without
-            // sending. The pool degrades by one slot.
+            // Triplet is lost in this branch. The pool degrades by one slot.
             tracing::error!("spawn_blocking join error: {e}");
             Err(api_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
