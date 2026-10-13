@@ -171,10 +171,24 @@ impl<T: Send> Pool<T> {
             if self.inner.closed.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(PoolError::Closed);
             }
+            // Re-check under the waiters lock: a checkin between the fast
+            // path and here pushed to `items` and would never wake us.
+            if let Some(item) = self.inner.items.lock().unwrap().pop_front() {
+                return Ok(PoolGuard::new(self.inner.clone(), item));
+            }
             waiters.push_back(Waiter::Async(tx));
         }
 
-        match rx.await {
+        // Callers wrap this in a timeout and clients disconnect, so this
+        // future may be dropped while queued — or right after an item was
+        // sent to it. `PendingCheckout` hands such an item back on drop.
+        let mut pending = PendingCheckout {
+            inner: self.inner.clone(),
+            rx: Some(rx),
+        };
+        let received = pending.rx.as_mut().expect("set above").await;
+        pending.rx = None;
+        match received {
             Ok(item) => Ok(PoolGuard::new(self.inner.clone(), item)),
             Err(_) => Err(PoolError::Closed),
         }
@@ -199,6 +213,10 @@ impl<T: Send> Pool<T> {
             let mut waiters = self.inner.waiters.lock().unwrap();
             if self.inner.closed.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(PoolError::Closed);
+            }
+            // Same lost-wakeup re-check as in `checkout`.
+            if let Some(item) = self.inner.items.lock().unwrap().pop_front() {
+                return Ok(PoolGuard::new(self.inner.clone(), item));
             }
             waiters.push_back(Waiter::Blocking(tx));
         }
@@ -238,21 +256,42 @@ impl<T> PoolInner<T> {
         if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
             return;
         }
+        // Lock order: waiters, then items (same as the checkout slow path).
         let mut waiters = self.waiters.lock().unwrap();
-        if let Some(waiter) = waiters.pop_front() {
-            drop(waiters);
-            match waiter {
-                Waiter::Async(tx) => {
-                    let _ = tx.send(item);
-                }
-                Waiter::Blocking(tx) => {
-                    let _ = tx.send(item);
-                }
+        let mut item = item;
+        while let Some(waiter) = waiters.pop_front() {
+            // A waiter whose checkout was dropped (timeout, client gone) is
+            // still queued; `send` hands the item back instead of losing it.
+            item = match waiter {
+                Waiter::Async(tx) => match tx.send(item) {
+                    Ok(()) => return,
+                    Err(item) => item,
+                },
+                Waiter::Blocking(tx) => match tx.send(item) {
+                    Ok(()) => return,
+                    Err(std::sync::mpsc::SendError(item)) => item,
+                },
+            };
+        }
+        self.items.lock().unwrap().push_back(item);
+    }
+}
+
+/// An async waiter's receiving end while [`Pool::checkout`] awaits it. If the
+/// checkout future is dropped, closes the channel and returns an item that
+/// may already have been sent to it.
+struct PendingCheckout<T> {
+    inner: std::sync::Arc<PoolInner<T>>,
+    rx: Option<tokio::sync::oneshot::Receiver<T>>,
+}
+
+impl<T> Drop for PendingCheckout<T> {
+    fn drop(&mut self) {
+        if let Some(mut rx) = self.rx.take() {
+            rx.close();
+            if let Ok(item) = rx.try_recv() {
+                self.inner.checkin(item);
             }
-        } else {
-            drop(waiters);
-            let mut items = self.items.lock().unwrap();
-            items.push_back(item);
         }
     }
 }
@@ -1813,6 +1852,62 @@ mod tests {
             .expect("slot leaked: checkout never resolved")
             .expect("checkout");
         assert_eq!(*item, 7);
+    }
+
+    #[tokio::test]
+    async fn test_checkin_skips_waiter_that_gave_up() {
+        // The REST handler wraps checkout in a timeout and clients
+        // disconnect while queued. Their waiter entry stays in the queue;
+        // checkin used to hand the item to it, losing the item for good.
+        let pool = Pool::new(vec![1u32]);
+        let primary = pool.checkout().await.expect("checkout");
+
+        let gave_up =
+            tokio::time::timeout(std::time::Duration::from_millis(50), pool.checkout()).await;
+        assert!(gave_up.is_err(), "pool is empty, the waiter must time out");
+
+        drop(primary);
+        assert_eq!(pool.available(), 1, "item went to the dead waiter");
+    }
+
+    #[tokio::test]
+    async fn test_checkout_dropped_after_item_sent_returns_it() {
+        // The item is sent to a queued waiter, but its future is dropped
+        // (timeout fires) before it is polled again.
+        let pool = Pool::new(vec![1u32]);
+        let primary = pool.checkout().await.expect("checkout");
+
+        let mut waiting = Box::pin(pool.checkout());
+        let first_poll =
+            tokio::time::timeout(std::time::Duration::from_millis(10), &mut waiting).await;
+        assert!(first_poll.is_err(), "waiter must be queued");
+
+        drop(primary); // sent into the queued waiter's channel
+        drop(waiting);
+        assert_eq!(pool.available(), 1, "item died with the dropped waiter");
+    }
+
+    #[tokio::test]
+    async fn test_waiters_after_dead_ones_still_get_items() {
+        let pool = std::sync::Arc::new(Pool::new(vec![1u32]));
+        let primary = pool.checkout().await.expect("checkout");
+
+        let gave_up =
+            tokio::time::timeout(std::time::Duration::from_millis(20), pool.checkout()).await;
+        assert!(gave_up.is_err());
+        let live = tokio::spawn({
+            let pool = pool.clone();
+            async move { pool.checkout().await.map(|g| *g) }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        drop(primary);
+        let got = tokio::time::timeout(std::time::Duration::from_secs(5), live)
+            .await
+            .expect("live waiter never woke")
+            .expect("join")
+            .expect("checkout");
+        assert_eq!(got, 1);
     }
 
     #[tokio::test]
