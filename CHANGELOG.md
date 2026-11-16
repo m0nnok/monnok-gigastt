@@ -57,6 +57,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   accumulated from a per-chunk estimate that ran one encoder frame short, losing
   40 ms per 20 s chunk — about 7 s over an hour, which also misaligned words
   against diarization turns. It is now anchored to the absolute sample position.
+- **`audio_too_long` named the cap as the file's length.** Decoding stops just
+  past the cap, so an 11-minute call under a 600 s cap was reported as "600s
+  long". The message now takes the length from the container header when it
+  has one (WAV, FLAC, MP3 with a Xing/Info header) and says "at least" either
+  way.
 
 ## [1.0.1] - 2026-05-06
 

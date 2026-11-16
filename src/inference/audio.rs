@@ -86,8 +86,13 @@ const RESAMPLE_WINDOW_SAMPLES: usize = 32_768;
 #[derive(Debug, Clone, Copy, thiserror::Error)]
 #[error("Audio file too long ({observed_s:.0}s). Maximum supported: {limit_s:.0}s.")]
 pub struct AudioTooLong {
-    /// Observed duration of the upload, in seconds.
+    /// Length of the upload, in seconds: the container-declared length when
+    /// the header carries one, otherwise what was decoded before the abort
+    /// (a lower bound, about the cap itself).
     pub observed_s: f64,
+    /// Audio actually decoded before the abort, in seconds — about the cap,
+    /// because the check runs on every packet.
+    pub decoded_s: f64,
     /// The cap that was exceeded, in seconds.
     pub limit_s: f64,
 }
@@ -396,8 +401,15 @@ fn decode_audio_inner(
         // crafted upload from allocating hundreds of MiB of PCM before the
         // post-loop guard gets a chance to run.
         if src_total > max_src_samples {
+            // The loop stops right past the cap, so `src_total` alone would
+            // report the limit itself as the file length (a 660 s upload came
+            // back as "600 s long"). When the container declares its length
+            // (WAV, FLAC, MP3 with a Xing/Info header) report that instead;
+            // it is never taken below what was actually decoded.
+            let observed_frames = n_frames_hint.unwrap_or(0).max(src_total);
             anyhow::bail!(AudioTooLong {
-                observed_s: src_total as f64 / sample_rate as f64,
+                observed_s: observed_frames as f64 / sample_rate as f64,
+                decoded_s: src_total as f64 / sample_rate as f64,
                 limit_s: max_duration_s,
             });
         }
@@ -1037,9 +1049,9 @@ mod tests {
             "0.9s of 48kHz audio must be accepted under a 1s cap"
         );
 
-        // And the overrun aborts as soon as the budget is crossed — the
-        // reported duration is ~the cap, not the full file length, because the
-        // decode loop never gets that far.
+        // And the overrun aborts as soon as the budget is crossed — the decoded
+        // amount is ~the cap, not the full file length, because the decode
+        // loop never gets that far.
         let over: Vec<i16> = vec![0; 3 * 48000]; // 3 seconds at 48kHz
         let wav = make_wav_bytes(&over, 48000);
         let err = decode_audio_bytes_shared_with_limit(Bytes::from(wav), 1.0)
@@ -1049,8 +1061,54 @@ mod tests {
             .expect("must be a typed AudioTooLong so callers can classify it");
         assert_eq!(too_long.limit_s, 1.0);
         assert!(
-            too_long.observed_s >= 1.0 && too_long.observed_s < 1.5,
-            "abort should fire just past the cap, got {}s",
+            too_long.decoded_s >= 1.0 && too_long.decoded_s < 1.5,
+            "abort should fire just past the cap, got {}s decoded",
+            too_long.decoded_s
+        );
+        // The WAV header declares its length, so the client is told the real
+        // one rather than the cap.
+        assert!(
+            (too_long.observed_s - 3.0).abs() < 0.01,
+            "observed length should come from the header, got {}s",
+            too_long.observed_s
+        );
+    }
+
+    #[test]
+    fn test_eleven_minute_call_passes_default_cap_and_fails_ten_minute_one() {
+        // Regression for CallCenter: an 11-minute phone call (8 kHz mono, as
+        // Primatel and Mango record them) came back 422 under the old fixed
+        // 600 s cap. The default must take it, a 600 s cap must refuse it as
+        // a typed AudioTooLong with the real length, and the default must stay
+        // above the hour CallCenter promises for a single call.
+        const CALL_S: usize = 660;
+        assert!(
+            DEFAULT_MAX_DURATION_S >= 3600.0,
+            "CallCenter sends calls up to 60 minutes; default cap is {DEFAULT_MAX_DURATION_S}s"
+        );
+        let call: Vec<i16> = vec![0; CALL_S * 8000];
+        let wav = Bytes::from(make_wav_bytes(&call, 8000));
+
+        let pcm = decode_audio_bytes_shared_with_limit(wav.clone(), DEFAULT_MAX_DURATION_S)
+            .expect("an 11-minute call must decode under the default cap");
+        // The resampler's group delay may leave the output a little short of
+        // the ideal length, never longer.
+        let ideal = CALL_S * 16000;
+        assert!(
+            pcm.len() <= ideal && pcm.len() > ideal - 16000,
+            "8 kHz must resample to ~16 kHz: {} samples for {ideal}",
+            pcm.len()
+        );
+
+        let err = decode_audio_bytes_shared_with_limit(wav, 600.0)
+            .expect_err("an 11-minute call must be refused under a 600 s cap");
+        let too_long = err
+            .downcast_ref::<AudioTooLong>()
+            .expect("must be a typed AudioTooLong so callers can classify it");
+        assert_eq!(too_long.limit_s, 600.0);
+        assert!(
+            (too_long.observed_s - CALL_S as f64).abs() < 0.01,
+            "client must be told the call's length, got {}s",
             too_long.observed_s
         );
     }

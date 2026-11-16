@@ -178,9 +178,11 @@ fn classify_engine_error(e: &GigasttError) -> (StatusCode, &'static str, String)
         } => (
             StatusCode::UNPROCESSABLE_ENTITY,
             "audio_too_long",
+            // "at least": a container without a declared length is decoded
+            // only up to the cap, so the true length stays unknown.
             format!(
-                "Audio is {observed_s:.0}s long; this server accepts up to {limit_s:.0}s. \
-                 Split the recording or raise --max-audio-duration-s."
+                "Audio is at least {observed_s:.0}s long; this server accepts up to \
+                 {limit_s:.0}s. Split the recording or raise --max-audio-duration-s."
             ),
         ),
         GigasttError::InvalidAudio { .. } => (

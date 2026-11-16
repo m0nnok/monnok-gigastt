@@ -492,7 +492,7 @@ components:
             audio_too_long:
               summary: Past the duration cap
               value:
-                error: "Audio is 4200s long; this server accepts up to 3900s. Split the recording or raise --max-audio-duration-s."
+                error: "Audio is at least 4200s long; this server accepts up to 3900s. Split the recording or raise --max-audio-duration-s."
                 code: audio_too_long
 
     InferenceError:
