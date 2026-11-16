@@ -1009,12 +1009,16 @@ async fn handle_binary_frame(
             *pending_byte = combined.pop();
         }
         combined
-            .chunks_exact(2)
-            .map(|chunk| i16::from_le_bytes([chunk[0], chunk[1]]) as f32 / 32768.0)
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| i16::from_le_bytes(pair) as f32 / 32768.0)
             .collect()
     } else {
-        data.chunks_exact(2)
-            .map(|chunk| i16::from_le_bytes([chunk[0], chunk[1]]) as f32 / 32768.0)
+        data.as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| i16::from_le_bytes(pair) as f32 / 32768.0)
             .collect()
     };
     let samples_16k = if client_sample_rate == 16000 {

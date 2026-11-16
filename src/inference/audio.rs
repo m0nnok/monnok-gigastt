@@ -20,6 +20,13 @@ const MAX_BUFFER_SAMPLES: usize = 16000 * 5; // 5 seconds at 16kHz
 /// few seconds of leader or trailer is not rejected on a rounding technicality.
 pub const DEFAULT_MAX_DURATION_S: f64 = 3900.0;
 
+// CallCenter sends phone calls of up to an hour; a default below that brings
+// back the 422s the old fixed 600 s cap produced on every call over 10 minutes.
+const _: () = assert!(
+    DEFAULT_MAX_DURATION_S >= 3600.0,
+    "the default duration cap must cover an hour-long call"
+);
+
 /// Hard ceiling on the configured cap. Guards against a typo in the env var or
 /// CLI flag turning the incremental duration check into a no-op.
 pub const ABSOLUTE_MAX_DURATION_S: f64 = 6.0 * 3600.0;
@@ -1078,14 +1085,10 @@ mod tests {
     fn test_eleven_minute_call_passes_default_cap_and_fails_ten_minute_one() {
         // Regression for CallCenter: an 11-minute phone call (8 kHz mono, as
         // Primatel and Mango record them) came back 422 under the old fixed
-        // 600 s cap. The default must take it, a 600 s cap must refuse it as
-        // a typed AudioTooLong with the real length, and the default must stay
-        // above the hour CallCenter promises for a single call.
+        // 600 s cap. The default must take it and a 600 s cap must refuse it
+        // as a typed AudioTooLong with the real length. (That the default
+        // covers a whole hour is a compile-time assertion next to it.)
         const CALL_S: usize = 660;
-        assert!(
-            DEFAULT_MAX_DURATION_S >= 3600.0,
-            "CallCenter sends calls up to 60 minutes; default cap is {DEFAULT_MAX_DURATION_S}s"
-        );
         let call: Vec<i16> = vec![0; CALL_S * 8000];
         let wav = Bytes::from(make_wav_bytes(&call, 8000));
 

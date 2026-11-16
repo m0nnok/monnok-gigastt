@@ -298,6 +298,9 @@ pub async fn models(State(state): State<Arc<AppState>>) -> Json<ModelInfo> {
 /// Accepts raw audio body. Supported formats: WAV, MP3, M4A/AAC, OGG, FLAC.
 /// Max body size enforced by the axum `DefaultBodyLimit` layer configured
 /// from [`RuntimeLimits::body_limit_bytes`] (default 50 MiB).
+// `ApiError` is a ready axum `Response`: boxing it would only add an
+// allocation on the error path for no benefit to callers.
+#[allow(clippy::result_large_err)]
 pub async fn transcribe(
     State(state): State<Arc<AppState>>,
     body: Bytes,
@@ -433,6 +436,7 @@ pub async fn transcribe(
 ///
 /// Real streaming: audio is processed chunk-by-chunk inside `spawn_blocking`,
 /// and segments are sent to the SSE stream via an mpsc channel as they are produced.
+#[allow(clippy::result_large_err)] // see `transcribe`
 pub async fn transcribe_stream(
     State(state): State<Arc<AppState>>,
     body: Bytes,
