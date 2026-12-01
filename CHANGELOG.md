@@ -84,7 +84,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Dependencies updated for RustSec advisories published since the lockfile
   was made:** `rustls` 0.23.46, `rustls-webpki` 0.103.17, `webpki-root-certs`
   1.0.12, `h2` 0.4.21, `tokio` 1.54.1, `openssl` 0.10.82, `url` 2.5.9,
-  `anyhow` 1.0.105, and the yanked `spin` 0.9.8 / `der` 0.8.0 replaced with
+  `anyhow` 1.0.105, `quinn-proto` 0.11.19, `quinn-udp` 0.5.16, `rustix` 1.1.6,
+  and the yanked `spin` 0.9.8 / `der` 0.8.0 replaced with
   0.9.9 / 0.8.3 (plus what `rustls` pulled in: `aws-lc-rs` 1.19.0,
   `aws-lc-sys` 0.47.0). Targeted `cargo update -p` within the existing
   requirements; `cargo deny check` is clean again.
