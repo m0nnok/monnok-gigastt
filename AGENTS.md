@@ -240,10 +240,13 @@ Downloaded to `~/.gigastt/models/` from `istupakov/gigaam-v3-onnx`:
 
 | Workflow | Trigger | What it does |
 |---|---|---|
-| `.github/workflows/ci.yml` | PR + main push | fmt, clippy, unit tests, feature compile checks (coreml, cuda, diarization), `cargo audit`, `cargo deny` |
+| `.github/workflows/ci.yml` | PR + main push | fmt, clippy, unit tests, production Docker image build (`Dockerfile`), `cargo audit`, `cargo deny` |
 | `.github/workflows/soak.yml` | Nightly 03:17 UTC + manual | soak_test + load_test with cached model |
-| `.github/workflows/release.yml` | Tag push `v*` + manual | Multi-arch build, tarball + SHA256, CycloneDX SBOM, SLSA provenance, minisign signatures |
-| `.github/workflows/homebrew.yml` | Release published | Update Homebrew tap Formula |
+
+The fork ships only the CPU Docker image. The upstream CoreML / CUDA / Android
+builds, the binary release workflow and the Homebrew tap update were removed
+from CI; the `coreml`, `cuda` and `ffi` features stay in the code but nothing
+builds them.
 
 ### E2E test strategy
 
