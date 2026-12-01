@@ -43,6 +43,11 @@ gigastt serve [OPTIONS]
                             before the handler runs, so the pool alone does
                             not limit how many uploads are resident.
                             Env: GIGASTT_MAX_CONCURRENT_UPLOADS.
+  --diarization-num-speakers <N>  Speakers in file transcription [default: 2].
+                            Every word gets one of N speaker labels; 0 = old
+                            threshold clustering (unknown count). WebSocket
+                            streaming is not affected.
+                            Env: GIGASTT_DIARIZATION_NUM_SPEAKERS.
   --rate-limit-per-minute <N>  Per-IP rate limit (requests/min). 0 = off (default).
                             Applies to /v1/* only; /health is exempt.
                             Env: GIGASTT_RATE_LIMIT_PER_MINUTE.

@@ -138,8 +138,10 @@ jobs:
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
       - name: Install cargo-tarpaulin
         run: cargo install cargo-tarpaulin --locked
+      # llvm engine instead of the default ptrace: under ptrace the decode tests
+      # (an 11-minute call at 8 kHz) ran past tarpaulin's 60 s per-test timeout.
       - name: Run tarpaulin
-        run: cargo tarpaulin --out xml --skip-clean
+        run: cargo tarpaulin --engine llvm --timeout 600 --out xml --skip-clean
       - uses: codecov/codecov-action@v5
         with:
           token: ${{ secrets.CODECOV_TOKEN }}

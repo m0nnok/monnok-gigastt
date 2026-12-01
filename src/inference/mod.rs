@@ -5,11 +5,13 @@
 pub mod audio;
 mod decode;
 mod features;
+pub mod speakers;
 mod tokenizer;
 
 #[cfg(feature = "diarization")]
 use polyvoice::{
-    DiarizationConfig as DiaConfig, FbankOnnxExtractor, OfflineDiarizer, OnlineDiarizer, SampleRate,
+    DiarizationConfig as DiaConfig, EmbeddingExtractor, FbankOnnxExtractor, OfflineDiarizer,
+    OnlineDiarizer, SampleRate,
 };
 
 #[cfg(feature = "diarization")]
@@ -622,6 +624,10 @@ pub struct Engine {
     /// Speaker encoder for diarization (None if model file is absent).
     #[cfg(feature = "diarization")]
     pub speaker_encoder: Option<FbankOnnxExtractor>,
+    /// Speakers the file-transcription diarization assumes; `0` keeps
+    /// polyvoice's threshold clustering. See [`speakers`].
+    #[cfg(feature = "diarization")]
+    diarization_num_speakers: usize,
 }
 
 impl Engine {
@@ -899,6 +905,12 @@ impl Engine {
             int8: is_int8,
             #[cfg(feature = "diarization")]
             speaker_encoder,
+            #[cfg(feature = "diarization")]
+            diarization_num_speakers: speakers::parse_num_speakers(
+                std::env::var("GIGASTT_DIARIZATION_NUM_SPEAKERS")
+                    .ok()
+                    .as_deref(),
+            ),
         })
     }
 
@@ -906,6 +918,21 @@ impl Engine {
     #[cfg(feature = "diarization")]
     pub fn has_speaker_encoder(&self) -> bool {
         self.speaker_encoder.is_some()
+    }
+
+    /// Speakers the file-transcription diarization assumes (`0` — decided by
+    /// polyvoice's similarity threshold).
+    #[cfg(feature = "diarization")]
+    pub fn diarization_num_speakers(&self) -> usize {
+        self.diarization_num_speakers
+    }
+
+    /// Fix the number of speakers for file transcription, capped at
+    /// [`speakers::MAX_NUM_SPEAKERS`]; `0` restores threshold clustering.
+    /// Streaming (WebSocket) diarization is not affected.
+    #[cfg(feature = "diarization")]
+    pub fn set_diarization_num_speakers(&mut self, n: usize) {
+        self.diarization_num_speakers = n.min(speakers::MAX_NUM_SPEAKERS);
     }
 
     /// Create a fresh streaming state for a new connection.
@@ -1244,12 +1271,13 @@ impl Engine {
         let Some(ref enc) = self.speaker_encoder else {
             return;
         };
+        if words.is_empty() {
+            return;
+        }
 
-        // `OfflineDiarizer::run` is a single opaque call over the whole buffer,
-        // so it cannot be interrupted once started — the best we can do is
-        // decline to start it when the budget is already spent. Transcription
-        // is the deliverable; speaker labels are an enrichment, so a blown
-        // deadline degrades to an unlabelled transcript rather than a 504.
+        // Transcription is the deliverable; speaker labels are an enrichment,
+        // so a blown deadline degrades to an unlabelled transcript rather than
+        // a 504.
         if let Some(d) = deadline
             && d.check().is_err()
         {
@@ -1260,23 +1288,96 @@ impl Engine {
             return;
         }
 
-        // Diarization is the one remaining step that runs over the whole
-        // buffer at once, and it lives in an external crate whose clustering
-        // cost we cannot read. Log enough to characterise how it scales with
-        // audio length before deciding whether it needs windowing: compare
-        // `rtf` across a 1/5/15/30/60-minute sweep — roughly flat means
-        // embedding extraction dominates (linear), sharply rising means the
-        // clustering does.
+        if self.diarization_num_speakers == 0 {
+            self.apply_threshold_diarization(float_samples, words, enc);
+            return;
+        }
+
+        let audio_s = float_samples.len() as f64 / 16000.0;
+        let rss_before_kb = read_rss_kb();
+        let started = std::time::Instant::now();
+        let spans: Vec<speakers::Span> = words
+            .iter()
+            .map(|w| speakers::Span::new(w.start, w.end))
+            .collect();
+        let config = DiaConfig::default();
+        let mut failed_windows = 0usize;
+        // Unlike the opaque `OfflineDiarizer::run`, embedding goes window by
+        // window here, so the budget is checked between windows too.
+        let result = speakers::diarize(
+            float_samples,
+            16000,
+            &spans,
+            self.diarization_num_speakers,
+            |chunk| {
+                if let Some(d) = deadline
+                    && d.check().is_err()
+                {
+                    return Err(speakers::Stop);
+                }
+                match enc.extract(chunk, &config) {
+                    Ok(embedding) => Ok(Some(embedding)),
+                    Err(e) => {
+                        failed_windows += 1;
+                        tracing::debug!("Speaker embedding skipped for a window: {e}");
+                        Ok(None)
+                    }
+                }
+            },
+        );
+        let elapsed = started.elapsed();
+        match result {
+            Ok(Some(outcome)) => {
+                for (word, &label) in words.iter_mut().zip(&outcome.labels) {
+                    word.speaker = Some(label);
+                }
+                tracing::info!(
+                    mode = "fixed",
+                    audio_s,
+                    elapsed_ms = elapsed.as_millis() as u64,
+                    rtf = elapsed.as_secs_f64() / audio_s.max(f64::EPSILON),
+                    regions = outcome.regions,
+                    windows = outcome.windows,
+                    clustered = outcome.clustered,
+                    failed_windows,
+                    num_speakers = outcome.num_speakers,
+                    rss_delta_mb = rss_delta_mb(rss_before_kb),
+                    "offline_diarization"
+                );
+            }
+            Ok(None) => tracing::warn!(
+                audio_s,
+                failed_windows,
+                "Offline diarization found no speech to embed; words left unlabelled"
+            ),
+            Err(speakers::Stop) => tracing::warn!(
+                audio_s,
+                elapsed_ms = elapsed.as_millis() as u64,
+                "Diarization stopped: inference budget spent; words left unlabelled"
+            ),
+        }
+    }
+
+    /// polyvoice's own offline diarizer: greedy clustering by a similarity
+    /// threshold, number of speakers unknown (`GIGASTT_DIARIZATION_NUM_SPEAKERS=0`).
+    /// It cannot be interrupted once started.
+    #[cfg(feature = "diarization")]
+    fn apply_threshold_diarization(
+        &self,
+        float_samples: &[f32],
+        words: &mut [WordInfo],
+        enc: &FbankOnnxExtractor,
+    ) {
         let audio_s = float_samples.len() as f64 / 16000.0;
         let rss_before_kb = read_rss_kb();
         let started = std::time::Instant::now();
 
-        let config = DiaConfig::default();
-        let diarizer = OfflineDiarizer::new(config);
+        let diarizer = OfflineDiarizer::new(DiaConfig::default());
         match diarizer.run(float_samples, enc) {
             Ok(dia_result) => {
                 let elapsed = started.elapsed();
                 tracing::info!(
+                    mode = "threshold",
                     audio_s,
                     elapsed_ms = elapsed.as_millis() as u64,
                     rtf = elapsed.as_secs_f64() / audio_s.max(f64::EPSILON),
@@ -1286,15 +1387,22 @@ impl Engine {
                     rss_delta_mb = rss_delta_mb(rss_before_kb),
                     "offline_diarization"
                 );
-                for word in words {
-                    let mid = (word.start + word.end) / 2.0;
-                    if let Some(turn) = dia_result
-                        .turns
-                        .iter()
-                        .find(|t| t.time.start <= mid && t.time.end >= mid)
-                    {
-                        word.speaker = Some(turn.speaker.0);
-                    }
+                // Turns leave gaps (short segments are dropped); a word in a
+                // gap takes the nearest turn instead of staying unlabelled.
+                let spans: Vec<speakers::Span> = words
+                    .iter()
+                    .map(|w| speakers::Span::new(w.start, w.end))
+                    .collect();
+                let turns: Vec<(speakers::Span, u32)> = dia_result
+                    .turns
+                    .iter()
+                    .map(|t| (speakers::Span::new(t.time.start, t.time.end), t.speaker.0))
+                    .collect();
+                for (word, label) in words
+                    .iter_mut()
+                    .zip(speakers::nearest_turn_labels(&spans, &turns))
+                {
+                    word.speaker = label;
                 }
             }
             Err(e) => {
