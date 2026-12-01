@@ -25,8 +25,11 @@ quantize = []
 ffi = ["ort/nnapi"]
 
 [dependencies]
-# ONNX Runtime
-ort = "2.0.0-rc.12"
+# ONNX Runtime. Pinned exactly: a caret requirement on a pre-release lets
+# Cargo resolve any later `2.0.0-rc.N`, and rc.15 changed the `Session::builder`
+# API that both this crate and `polyvoice` call — a fresh resolution (no
+# Cargo.lock, e.g. `cargo install`) no longer compiled.
+ort = "=2.0.0-rc.12"
 
 # Async runtime
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "signal", "macros", "fs"] }

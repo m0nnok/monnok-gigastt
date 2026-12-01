@@ -49,7 +49,12 @@ enum Commands {
         /// Additional Origin allowed to call the REST / WebSocket API (repeatable).
         /// Loopback origins (localhost, 127.0.0.1, ::1) are always allowed.
         /// Match is exact and case-insensitive, e.g. `https://app.example.com`.
-        #[arg(long = "allow-origin", value_name = "URL")]
+        #[arg(
+            long = "allow-origin",
+            value_name = "URL",
+            env = "GIGASTT_ALLOW_ORIGIN",
+            value_delimiter = ','
+        )]
         allow_origin: Vec<String>,
 
         /// Echo `Access-Control-Allow-Origin: *` and accept any cross-origin
@@ -67,9 +72,34 @@ enum Commands {
         #[arg(long, env = "GIGASTT_WS_FRAME_MAX_BYTES", default_value_t = 512 * 1024)]
         ws_frame_max_bytes: usize,
 
-        /// Maximum REST request body size (bytes).
-        #[arg(long, env = "GIGASTT_BODY_LIMIT_BYTES", default_value_t = 50 * 1024 * 1024)]
+        /// Maximum REST request body size (bytes). Default 256 MiB, which
+        /// covers an hour of compressed audio or 16 kHz mono WAV. Raise it only
+        /// alongside `--max-concurrent-uploads`, which is what actually bounds
+        /// how many bodies of this size can be in flight at once.
+        #[arg(long, env = "GIGASTT_BODY_LIMIT_BYTES", default_value_t = 256 * 1024 * 1024)]
         body_limit_bytes: usize,
+
+        /// Maximum accepted audio duration (seconds). Default 3900 (65 min).
+        /// Enforced during decode, so an oversized upload is aborted before its
+        /// PCM is fully realized.
+        #[arg(
+            long,
+            env = "GIGASTT_MAX_AUDIO_DURATION_S",
+            default_value_t = gigastt::inference::audio::DEFAULT_MAX_DURATION_S
+        )]
+        max_audio_duration_s: f64,
+
+        /// Wall-clock budget for a single transcription (seconds). `0` disables
+        /// the cap. Checked at chunk boundaries, so the session triplet is
+        /// always returned to the pool rather than leaked.
+        #[arg(long, env = "GIGASTT_MAX_INFERENCE_SECS", default_value_t = 1800)]
+        max_inference_secs: u64,
+
+        /// Maximum concurrent `/v1/transcribe*` requests. `0` derives it from
+        /// the pool size (2x). Bounds peak memory: axum buffers each upload
+        /// body whole before the handler runs.
+        #[arg(long, env = "GIGASTT_MAX_CONCURRENT_UPLOADS", default_value_t = 0)]
+        max_concurrent_uploads: usize,
 
         /// Per-IP rate limit — requests per minute. 0 = off (default).
         #[arg(long, env = "GIGASTT_RATE_LIMIT_PER_MINUTE", default_value_t = 0)]
@@ -99,8 +129,14 @@ enum Commands {
         shutdown_drain_secs: u64,
 
         /// Pool checkout timeout (seconds). REST and WebSocket handlers wait
-        /// this long for a free session triplet before returning 503.
-        #[arg(long, env = "GIGASTT_POOL_CHECKOUT_TIMEOUT_SECS", default_value_t = 30)]
+        /// this long for a free session triplet before returning 503. Default
+        /// 300: with long files occupying the pool for tens of minutes, a
+        /// 30-second window rejected callers whenever the server was merely busy.
+        #[arg(
+            long,
+            env = "GIGASTT_POOL_CHECKOUT_TIMEOUT_SECS",
+            default_value_t = 300
+        )]
         pool_checkout_timeout_secs: u64,
 
         /// Skip the automatic INT8 quantization step after download.
@@ -221,6 +257,17 @@ fn is_loopback_host(host: &str) -> bool {
     false
 }
 
+fn env_flag_enabled(name: &str, default: bool) -> bool {
+    match std::env::var(name) {
+        Ok(value) => match value.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" => false,
+            _ => default,
+        },
+        Err(_) => default,
+    }
+}
+
 /// Ensure the INT8 encoder exists, producing it via the native Rust
 /// quantization pipeline if missing. Honoured by `serve` and `download`.
 /// First-time quantization takes ~2 minutes on the 844 MB FP32 encoder.
@@ -275,11 +322,26 @@ async fn main() -> anyhow::Result<()> {
             max_session_secs,
             shutdown_drain_secs,
             pool_checkout_timeout_secs,
+            max_audio_duration_s,
+            max_inference_secs,
+            max_concurrent_uploads,
             skip_quantize,
             trust_proxy,
         } => {
             ensure_bind_allowed(&host, bind_all)?;
+            // Install the process-wide cap before the engine loads so the
+            // library entry points that do not carry `RuntimeLimits` (the CLI
+            // `transcribe` path, FFI) agree with the server.
+            inference::audio::set_max_audio_duration_s(max_audio_duration_s);
             model::ensure_model(&model_dir).await?;
+            #[cfg(feature = "diarization")]
+            {
+                if env_flag_enabled("GIGASTT_DIARIZATION", true) {
+                    model::ensure_speaker_model(&model_dir).await?;
+                } else {
+                    tracing::info!("Speaker diarization disabled by GIGASTT_DIARIZATION");
+                }
+            }
             ensure_int8_encoder(&model_dir, skip_quantize)?;
             let engine = inference::Engine::load_with_pool_size(&model_dir, pool_size)?;
             log_rss();
@@ -299,6 +361,9 @@ async fn main() -> anyhow::Result<()> {
                     max_session_secs,
                     shutdown_drain_secs,
                     pool_checkout_timeout_secs,
+                    max_audio_duration_s: inference::audio::max_audio_duration_s(),
+                    max_inference_secs,
+                    max_concurrent_uploads,
                 },
                 metrics_enabled: metrics,
                 trust_proxy,
@@ -393,5 +458,33 @@ mod tests {
     #[test]
     fn test_ensure_bind_allowed_explicit_flag_ok() {
         ensure_bind_allowed("0.0.0.0", true).expect("explicit --bind-all must pass");
+    }
+
+    #[test]
+    fn test_env_flag_enabled_parses_common_values() {
+        const NAME: &str = "GIGASTT_TEST_FLAG";
+        unsafe {
+            std::env::remove_var(NAME);
+        }
+        assert!(env_flag_enabled(NAME, true));
+        assert!(!env_flag_enabled(NAME, false));
+
+        for value in ["1", "true", "TRUE", "yes", "on"] {
+            unsafe {
+                std::env::set_var(NAME, value);
+            }
+            assert!(env_flag_enabled(NAME, false));
+        }
+
+        for value in ["0", "false", "FALSE", "no", "off"] {
+            unsafe {
+                std::env::set_var(NAME, value);
+            }
+            assert!(!env_flag_enabled(NAME, true));
+        }
+
+        unsafe {
+            std::env::remove_var(NAME);
+        }
     }
 }

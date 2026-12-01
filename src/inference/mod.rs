@@ -9,14 +9,11 @@ mod tokenizer;
 
 #[cfg(feature = "diarization")]
 use polyvoice::{
-    DiarizationConfig as DiaConfig, OfflineDiarizer, OnlineDiarizer, OnnxEmbeddingExtractor,
-    SampleRate,
+    DiarizationConfig as DiaConfig, FbankOnnxExtractor, OfflineDiarizer, OnlineDiarizer, SampleRate,
 };
 
 #[cfg(feature = "diarization")]
 const SPEAKER_EMBEDDING_DIM: usize = 256;
-#[cfg(feature = "diarization")]
-const SPEAKER_SEGMENT_SAMPLES: usize = 24000;
 #[cfg(feature = "diarization")]
 const SPEAKER_POOL_SIZE: usize = 4;
 
@@ -61,6 +58,17 @@ pub(crate) fn now_timestamp() -> f64 {
 const ENCODER_SUBSAMPLING: usize = 4;
 /// Seconds per encoder frame (HOP_LENGTH * ENCODER_SUBSAMPLING / 16000 = 0.04s).
 const SECONDS_PER_FRAME: f64 = (HOP_LENGTH as f64 * ENCODER_SUBSAMPLING as f64) / 16000.0;
+/// Maximum mel frames to send through the offline encoder in one call.
+///
+/// Longer files are decoded successfully, but a single huge encoder input can
+/// exceed ONNX Runtime/model limits. Above this threshold we split the file
+/// into offline chunks while preserving one REST "full JSON response".
+const OFFLINE_FULL_ENCODER_MAX_FRAMES: usize = 3000;
+/// Offline chunk size for long REST/file transcriptions.
+///
+/// 20s keeps enough acoustic context for coherent decoding while staying well
+/// below the one-shot encoder threshold above.
+const OFFLINE_CHUNK_SAMPLES: usize = 16000 * 20;
 
 /// Default number of session triplets in the pool.
 #[cfg(target_os = "android")]
@@ -163,10 +171,24 @@ impl<T: Send> Pool<T> {
             if self.inner.closed.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(PoolError::Closed);
             }
+            // Re-check under the waiters lock: a checkin between the fast
+            // path and here pushed to `items` and would never wake us.
+            if let Some(item) = self.inner.items.lock().unwrap().pop_front() {
+                return Ok(PoolGuard::new(self.inner.clone(), item));
+            }
             waiters.push_back(Waiter::Async(tx));
         }
 
-        match rx.await {
+        // Callers wrap this in a timeout and clients disconnect, so this
+        // future may be dropped while queued — or right after an item was
+        // sent to it. `PendingCheckout` hands such an item back on drop.
+        let mut pending = PendingCheckout {
+            inner: self.inner.clone(),
+            rx: Some(rx),
+        };
+        let received = pending.rx.as_mut().expect("set above").await;
+        pending.rx = None;
+        match received {
             Ok(item) => Ok(PoolGuard::new(self.inner.clone(), item)),
             Err(_) => Err(PoolError::Closed),
         }
@@ -191,6 +213,10 @@ impl<T: Send> Pool<T> {
             let mut waiters = self.inner.waiters.lock().unwrap();
             if self.inner.closed.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(PoolError::Closed);
+            }
+            // Same lost-wakeup re-check as in `checkout`.
+            if let Some(item) = self.inner.items.lock().unwrap().pop_front() {
+                return Ok(PoolGuard::new(self.inner.clone(), item));
             }
             waiters.push_back(Waiter::Blocking(tx));
         }
@@ -230,21 +256,42 @@ impl<T> PoolInner<T> {
         if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
             return;
         }
+        // Lock order: waiters, then items (same as the checkout slow path).
         let mut waiters = self.waiters.lock().unwrap();
-        if let Some(waiter) = waiters.pop_front() {
-            drop(waiters);
-            match waiter {
-                Waiter::Async(tx) => {
-                    let _ = tx.send(item);
-                }
-                Waiter::Blocking(tx) => {
-                    let _ = tx.send(item);
-                }
+        let mut item = item;
+        while let Some(waiter) = waiters.pop_front() {
+            // A waiter whose checkout was dropped (timeout, client gone) is
+            // still queued; `send` hands the item back instead of losing it.
+            item = match waiter {
+                Waiter::Async(tx) => match tx.send(item) {
+                    Ok(()) => return,
+                    Err(item) => item,
+                },
+                Waiter::Blocking(tx) => match tx.send(item) {
+                    Ok(()) => return,
+                    Err(std::sync::mpsc::SendError(item)) => item,
+                },
+            };
+        }
+        self.items.lock().unwrap().push_back(item);
+    }
+}
+
+/// An async waiter's receiving end while [`Pool::checkout`] awaits it. If the
+/// checkout future is dropped, closes the channel and returns an item that
+/// may already have been sent to it.
+struct PendingCheckout<T> {
+    inner: std::sync::Arc<PoolInner<T>>,
+    rx: Option<tokio::sync::oneshot::Receiver<T>>,
+}
+
+impl<T> Drop for PendingCheckout<T> {
+    fn drop(&mut self) {
+        if let Some(mut rx) = self.rx.take() {
+            rx.close();
+            if let Ok(item) = rx.try_recv() {
+                self.inner.checkin(item);
             }
-        } else {
-            drop(waiters);
-            let mut items = self.items.lock().unwrap();
-            items.push_back(item);
         }
     }
 }
@@ -283,6 +330,46 @@ impl<T> PoolGuard<T> {
         let reservation = OwnedReservation { inner };
         (item, reservation)
     }
+}
+
+impl<T: Send + 'static> PoolGuard<T> {
+    /// Run `f` with the item on tokio's blocking pool and check the item back
+    /// in *inside* the blocking task, panic or not.
+    ///
+    /// The returned future may be dropped at any point without losing the
+    /// item: axum drops a handler future when the client disconnects, and a
+    /// checkin placed after `.await` in the handler would never run — every
+    /// such disconnect used to leak one slot until the pool served nobody
+    /// (requests then wait `pool_checkout_timeout_secs` and `/health` stays
+    /// green). The blocking task runs to completion on its own.
+    pub async fn run_blocking<R, F>(self, f: F) -> Result<R, BlockingTaskError>
+    where
+        R: Send + 'static,
+        F: FnOnce(&mut T) -> R + Send + 'static,
+    {
+        let (mut item, reservation) = self.into_owned();
+        let joined = tokio::task::spawn_blocking(move || {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut item)));
+            reservation.checkin(item);
+            r
+        })
+        .await;
+        match joined {
+            Ok(Ok(r)) => Ok(r),
+            Ok(Err(_panic)) => Err(BlockingTaskError::Panicked),
+            Err(e) => Err(BlockingTaskError::Join(e)),
+        }
+    }
+}
+
+/// Why [`PoolGuard::run_blocking`] produced no result.
+#[derive(Debug)]
+pub enum BlockingTaskError {
+    /// The closure panicked; the item was recovered and checked in.
+    Panicked,
+    /// The blocking task did not run to completion (runtime shutdown before
+    /// it started). The item is lost; the pool degrades by one slot.
+    Join(tokio::task::JoinError),
 }
 
 impl<T> Deref for PoolGuard<T> {
@@ -534,7 +621,7 @@ pub struct Engine {
     int8: bool,
     /// Speaker encoder for diarization (None if model file is absent).
     #[cfg(feature = "diarization")]
-    pub speaker_encoder: Option<OnnxEmbeddingExtractor>,
+    pub speaker_encoder: Option<FbankOnnxExtractor>,
 }
 
 impl Engine {
@@ -582,6 +669,8 @@ impl Engine {
     fn load_sessions(
         dir: &Path,
         prepacked: &ort::session::builder::PrepackedWeights,
+        #[cfg_attr(any(feature = "coreml", feature = "cuda"), allow(unused_variables))]
+        ort_intra_threads: usize,
     ) -> anyhow::Result<(Session, Session, Session)> {
         let encoder_path = if dir.join("v3_e2e_rnnt_encoder_int8.onnx").exists() {
             dir.join("v3_e2e_rnnt_encoder_int8.onnx")
@@ -680,7 +769,7 @@ impl Engine {
                 .map_err(ort_err)?
                 .with_prepacked_weights(prepacked)
                 .map_err(ort_err)?
-                .with_intra_threads(1)
+                .with_intra_threads(ort_intra_threads)
                 .map_err(ort_err)?
                 .with_inter_threads(1)
                 .map_err(ort_err)?
@@ -729,7 +818,11 @@ impl Engine {
         #[cfg(feature = "cuda")]
         tracing::info!("Using CUDA execution provider (falls back to CPU if unavailable)");
         #[cfg(not(any(feature = "coreml", feature = "cuda")))]
-        tracing::info!("Using CPU execution provider");
+        let ort_intra_threads = ort_intra_threads_from_env();
+        #[cfg(not(any(feature = "coreml", feature = "cuda")))]
+        tracing::info!(ort_intra_threads, "Using CPU execution provider");
+        #[cfg(any(feature = "coreml", feature = "cuda"))]
+        let ort_intra_threads = 1;
 
         // Shared prepacked weights container (Arc-based, thread-safe)
         let prepacked = ort::session::builder::PrepackedWeights::new();
@@ -744,7 +837,8 @@ impl Engine {
                                 "Loading session triplet {}/{pool_size} (shared weights)",
                                 i + 1
                             );
-                            let (encoder, decoder, joiner) = Self::load_sessions(dir, pp)?;
+                            let (encoder, decoder, joiner) =
+                                Self::load_sessions(dir, pp, ort_intra_threads)?;
                             Ok(SessionTriplet {
                                 encoder,
                                 decoder,
@@ -775,13 +869,12 @@ impl Engine {
         #[cfg(feature = "diarization")]
         let speaker_encoder = {
             let model_path = dir.join("wespeaker_resnet34.onnx");
-            if model_path.exists() {
-                match OnnxEmbeddingExtractor::new(
-                    &model_path,
-                    SPEAKER_EMBEDDING_DIM,
-                    SPEAKER_SEGMENT_SAMPLES,
-                    SPEAKER_POOL_SIZE,
-                ) {
+            if !diarization_enabled_from_env() {
+                tracing::info!("Speaker diarization disabled by GIGASTT_DIARIZATION");
+                None
+            } else if model_path.exists() {
+                match FbankOnnxExtractor::new(&model_path, SPEAKER_EMBEDDING_DIM, SPEAKER_POOL_SIZE)
+                {
                     Ok(enc) => {
                         tracing::info!("Speaker encoder loaded (diarization available)");
                         Some(enc)
@@ -978,11 +1071,8 @@ impl Engine {
         path: &str,
         triplet: &mut SessionTriplet,
     ) -> Result<TranscribeResult, GigasttError> {
-        let float_samples =
-            audio::decode_audio_file(path).map_err(|e| GigasttError::InvalidAudio {
-                reason: format!("{e:#}"),
-            })?;
-        self.transcribe_samples(&float_samples, triplet)
+        let float_samples = audio::decode_audio_file(path).map_err(classify_decode_error)?;
+        self.transcribe_samples(&float_samples, triplet, None)
     }
 
     /// Transcribe audio from raw bytes in memory (no temp file needed).
@@ -1011,11 +1101,35 @@ impl Engine {
         data: bytes::Bytes,
         triplet: &mut SessionTriplet,
     ) -> Result<TranscribeResult, GigasttError> {
-        let float_samples =
-            audio::decode_audio_bytes_shared(data).map_err(|e| GigasttError::InvalidAudio {
-                reason: format!("{e:#}"),
-            })?;
-        self.transcribe_samples(&float_samples, triplet)
+        self.transcribe_bytes_shared_with_limits(data, triplet, audio::max_audio_duration_s(), None)
+    }
+
+    /// [`Engine::transcribe_bytes_shared`] with an explicit duration cap and
+    /// wall-clock deadline.
+    ///
+    /// The server passes its configured `RuntimeLimits` here rather than
+    /// relying on process-wide state. `deadline` is checked cooperatively at
+    /// chunk boundaries, which matters because the caller runs this inside
+    /// `spawn_blocking`: a `tokio::time::timeout` around the join handle would
+    /// return early while the thread kept running and never released its pool
+    /// slot.
+    ///
+    /// # Errors
+    ///
+    /// [`GigasttError::AudioTooLong`] past `max_duration_s`,
+    /// [`GigasttError::InvalidAudio`] if the bytes cannot be decoded,
+    /// [`GigasttError::Timeout`] past `deadline`, or
+    /// [`GigasttError::Inference`] if the ONNX runtime fails.
+    pub fn transcribe_bytes_shared_with_limits(
+        &self,
+        data: bytes::Bytes,
+        triplet: &mut SessionTriplet,
+        max_duration_s: f64,
+        deadline: Option<Deadline>,
+    ) -> Result<TranscribeResult, GigasttError> {
+        let float_samples = audio::decode_audio_bytes_shared_with_limit(data, max_duration_s)
+            .map_err(classify_decode_error)?;
+        self.transcribe_samples(&float_samples, triplet, deadline)
     }
 
     /// Run the full mel + encoder + RNN-T decode pipeline on an already-decoded
@@ -1025,8 +1139,18 @@ impl Engine {
         &self,
         float_samples: &[f32],
         triplet: &mut SessionTriplet,
+        deadline: Option<Deadline>,
     ) -> Result<TranscribeResult, GigasttError> {
         let duration_s = float_samples.len() as f64 / 16000.0;
+        let estimated_frames = estimate_mel_frames(float_samples.len());
+        if estimated_frames > OFFLINE_FULL_ENCODER_MAX_FRAMES {
+            tracing::info!(
+                estimated_frames,
+                threshold = OFFLINE_FULL_ENCODER_MAX_FRAMES,
+                "Long audio detected, using chunked offline transcription"
+            );
+            return self.transcribe_samples_chunked(float_samples, duration_s, triplet, deadline);
+        }
 
         let (features, num_frames) = self.features.compute(float_samples);
         tracing::info!("Extracted {} mel frames", num_frames);
@@ -1038,27 +1162,7 @@ impl Engine {
             .map_err(|e| GigasttError::Inference { source: e.into() })?;
 
         #[cfg(feature = "diarization")]
-        if let Some(ref enc) = self.speaker_encoder {
-            let config = DiaConfig::default();
-            let diarizer = OfflineDiarizer::new(config);
-            match diarizer.run(float_samples, enc) {
-                Ok(dia_result) => {
-                    for word in &mut words {
-                        let mid = (word.start + word.end) / 2.0;
-                        if let Some(turn) = dia_result
-                            .turns
-                            .iter()
-                            .find(|t| t.time.start <= mid && t.time.end >= mid)
-                        {
-                            word.speaker = Some(turn.speaker.0);
-                        }
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!("Offline diarization failed: {e:#}");
-                }
-            }
-        }
+        self.apply_offline_diarization(float_samples, &mut words, deadline);
 
         let text: String = words
             .iter()
@@ -1071,6 +1175,136 @@ impl Engine {
             words,
             duration_s,
         })
+    }
+
+    fn transcribe_samples_chunked(
+        &self,
+        float_samples: &[f32],
+        duration_s: f64,
+        triplet: &mut SessionTriplet,
+        deadline: Option<Deadline>,
+    ) -> Result<TranscribeResult, GigasttError> {
+        let mut decoder_state = DecoderState::new(self.tokenizer.blank_id());
+        let mut cumulative_samples = 0usize;
+        let mut words = Vec::new();
+
+        for chunk in float_samples.chunks(OFFLINE_CHUNK_SAMPLES) {
+            // Cooperative cancellation. Returning here (rather than being
+            // killed from outside) is what lets the caller check the session
+            // triplet back into the pool instead of leaking it.
+            if let Some(d) = deadline {
+                d.check()?;
+            }
+            let frame_offset = offline_frame_offset(cumulative_samples);
+            let (features, num_frames) = self.features.compute(chunk);
+            tracing::info!(
+                chunk_samples = chunk.len(),
+                num_frames,
+                frame_offset,
+                "Extracted offline chunk mel frames"
+            );
+
+            let (mut chunk_words, _endpoint) = self
+                .run_inference(
+                    triplet,
+                    &features,
+                    num_frames,
+                    &mut decoder_state,
+                    frame_offset,
+                )
+                .map_err(|e| GigasttError::Inference { source: e.into() })?;
+
+            words.append(&mut chunk_words);
+            cumulative_samples += chunk.len();
+        }
+
+        #[cfg(feature = "diarization")]
+        self.apply_offline_diarization(float_samples, &mut words, deadline);
+
+        let text = words
+            .iter()
+            .map(|w| w.word.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        Ok(TranscribeResult {
+            text,
+            words,
+            duration_s,
+        })
+    }
+
+    #[cfg(feature = "diarization")]
+    fn apply_offline_diarization(
+        &self,
+        float_samples: &[f32],
+        words: &mut [WordInfo],
+        deadline: Option<Deadline>,
+    ) {
+        let Some(ref enc) = self.speaker_encoder else {
+            return;
+        };
+
+        // `OfflineDiarizer::run` is a single opaque call over the whole buffer,
+        // so it cannot be interrupted once started — the best we can do is
+        // decline to start it when the budget is already spent. Transcription
+        // is the deliverable; speaker labels are an enrichment, so a blown
+        // deadline degrades to an unlabelled transcript rather than a 504.
+        if let Some(d) = deadline
+            && d.check().is_err()
+        {
+            tracing::warn!(
+                elapsed_s = d.elapsed().as_secs_f64(),
+                "Skipping diarization: inference budget already spent"
+            );
+            return;
+        }
+
+        // Diarization is the one remaining step that runs over the whole
+        // buffer at once, and it lives in an external crate whose clustering
+        // cost we cannot read. Log enough to characterise how it scales with
+        // audio length before deciding whether it needs windowing: compare
+        // `rtf` across a 1/5/15/30/60-minute sweep — roughly flat means
+        // embedding extraction dominates (linear), sharply rising means the
+        // clustering does.
+        let audio_s = float_samples.len() as f64 / 16000.0;
+        let rss_before_kb = read_rss_kb();
+        let started = std::time::Instant::now();
+
+        let config = DiaConfig::default();
+        let diarizer = OfflineDiarizer::new(config);
+        match diarizer.run(float_samples, enc) {
+            Ok(dia_result) => {
+                let elapsed = started.elapsed();
+                tracing::info!(
+                    audio_s,
+                    elapsed_ms = elapsed.as_millis() as u64,
+                    rtf = elapsed.as_secs_f64() / audio_s.max(f64::EPSILON),
+                    turns = dia_result.turns.len(),
+                    segments = dia_result.segments.len(),
+                    num_speakers = dia_result.num_speakers,
+                    rss_delta_mb = rss_delta_mb(rss_before_kb),
+                    "offline_diarization"
+                );
+                for word in words {
+                    let mid = (word.start + word.end) / 2.0;
+                    if let Some(turn) = dia_result
+                        .turns
+                        .iter()
+                        .find(|t| t.time.start <= mid && t.time.end >= mid)
+                    {
+                        word.speaker = Some(turn.speaker.0);
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!(
+                    audio_s,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "Offline diarization failed: {e:#}"
+                );
+            }
+        }
     }
 
     fn run_inference(
@@ -1211,6 +1445,147 @@ impl Engine {
     }
 }
 
+fn estimate_mel_frames(sample_count: usize) -> usize {
+    if sample_count < N_FFT {
+        1
+    } else {
+        (sample_count - N_FFT) / HOP_LENGTH + 1
+    }
+}
+
+/// Map a decode failure onto the typed error surface.
+///
+/// Duration overruns are classified by downcasting to [`audio::AudioTooLong`]
+/// rather than by inspecting the message, so rewording a context string cannot
+/// silently reclassify the error. Everything else keeps the full `anyhow` chain
+/// in `reason` for operators — callers that cross a trust boundary are expected
+/// to render their own message rather than echo it.
+/// Resident set size in KiB, on platforms that expose it cheaply.
+///
+/// Linux-only: `/proc/self/statm` reports RSS in pages and is a single small
+/// read, so it is safe to sample around a long-running step. Elsewhere the
+/// measurement is simply absent rather than approximated.
+#[cfg(feature = "diarization")]
+fn read_rss_kb() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
+        let rss_pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
+        Some(rss_pages * 4) // 4 KiB pages
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// RSS growth in MiB since `before_kb`, or `-1.0` when unavailable.
+#[cfg(feature = "diarization")]
+fn rss_delta_mb(before_kb: Option<u64>) -> f64 {
+    match (before_kb, read_rss_kb()) {
+        (Some(before), Some(after)) => (after as f64 - before as f64) / 1024.0,
+        _ => -1.0,
+    }
+}
+
+/// Cooperative wall-clock budget for a single transcription.
+///
+/// Offline transcription runs on a blocking thread, and `spawn_blocking` tasks
+/// cannot be cancelled from the outside — wrapping the join handle in a timeout
+/// would hand the client an error while the thread carried on holding its pool
+/// slot. So the budget is carried inward and checked at chunk boundaries, where
+/// returning early releases everything cleanly.
+#[derive(Debug, Clone, Copy)]
+pub struct Deadline {
+    started: std::time::Instant,
+    limit: std::time::Duration,
+}
+
+impl Deadline {
+    /// A budget of `limit` starting now. `None` when `limit` is zero, which is
+    /// the documented way to disable the cap.
+    pub fn after(limit: std::time::Duration) -> Option<Self> {
+        if limit.is_zero() {
+            return None;
+        }
+        Some(Self {
+            started: std::time::Instant::now(),
+            limit,
+        })
+    }
+
+    /// Wall-clock time since the budget started.
+    pub fn elapsed(&self) -> std::time::Duration {
+        self.started.elapsed()
+    }
+
+    /// `Err(GigasttError::Timeout)` once the budget is spent.
+    pub fn check(&self) -> Result<(), GigasttError> {
+        let elapsed = self.elapsed();
+        if elapsed > self.limit {
+            return Err(GigasttError::Timeout {
+                elapsed_s: elapsed.as_secs_f64(),
+            });
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn classify_decode_error(e: anyhow::Error) -> GigasttError {
+    match e.downcast_ref::<audio::AudioTooLong>() {
+        Some(too_long) => GigasttError::AudioTooLong {
+            observed_s: too_long.observed_s,
+            limit_s: too_long.limit_s,
+        },
+        None => GigasttError::InvalidAudio {
+            reason: format!("{e:#}"),
+        },
+    }
+}
+
+/// Absolute encoder-frame index of sample `sample_index` in the 16 kHz stream.
+///
+/// One encoder frame spans `HOP_LENGTH * ENCODER_SUBSAMPLING` = 640 samples =
+/// 40 ms, which is exactly what [`SECONDS_PER_FRAME`] converts back to.
+///
+/// Anchoring to the absolute sample position matters for long files. The
+/// previous implementation accumulated a per-chunk estimate derived from
+/// `estimate_mel_frames` (the `center=false` formula `(n - N_FFT)/HOP + 1`),
+/// which is one mel frame short of elapsed time for a full chunk. Summed over
+/// a 60-minute file that lost 40 ms per 20 s chunk — about 7 s of drift by the
+/// end, which misaligns word timestamps against diarization turns.
+fn offline_frame_offset(sample_index: usize) -> usize {
+    sample_index / (HOP_LENGTH * ENCODER_SUBSAMPLING)
+}
+
+fn ort_intra_threads_from_env() -> usize {
+    parse_ort_intra_threads(std::env::var("GIGASTT_ORT_INTRA_THREADS").ok().as_deref())
+}
+
+fn parse_ort_intra_threads(value: Option<&str>) -> usize {
+    match value.and_then(|v| v.trim().parse::<usize>().ok()) {
+        Some(threads) if threads > 0 => threads,
+        _ => 1,
+    }
+}
+
+#[cfg(feature = "diarization")]
+fn diarization_enabled_from_env() -> bool {
+    parse_env_flag(std::env::var("GIGASTT_DIARIZATION").ok().as_deref(), true)
+}
+
+#[cfg(feature = "diarization")]
+fn parse_env_flag(value: Option<&str>, default: bool) -> bool {
+    match value {
+        Some(value) => match value.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" => false,
+            _ => default,
+        },
+        None => default,
+    }
+}
+
 /// Result of file transcription, including word-level details.
 #[derive(Debug, Clone, Serialize)]
 pub struct TranscribeResult {
@@ -1260,6 +1635,75 @@ mod tests {
     fn test_decoder_state_custom_blank_id() {
         let state = DecoderState::new(42);
         assert_eq!(state.prev_token, 42);
+    }
+
+    #[test]
+    fn test_offline_chunk_size_stays_below_full_encoder_threshold() {
+        assert!(estimate_mel_frames(OFFLINE_CHUNK_SAMPLES) < OFFLINE_FULL_ENCODER_MAX_FRAMES);
+    }
+
+    #[test]
+    fn test_offline_frame_offset_is_absolute_sample_position() {
+        // One encoder frame covers HOP_LENGTH * ENCODER_SUBSAMPLING = 640 samples.
+        assert_eq!(offline_frame_offset(0), 0);
+        assert_eq!(offline_frame_offset(OFFLINE_CHUNK_SAMPLES), 500);
+        assert_eq!(offline_frame_offset(3 * OFFLINE_CHUNK_SAMPLES), 1500);
+    }
+
+    #[test]
+    fn test_offline_chunk_samples_align_to_encoder_frames() {
+        // The offset is only exact for every chunk if the chunk length is a
+        // whole number of encoder frames.
+        assert_eq!(
+            OFFLINE_CHUNK_SAMPLES % (HOP_LENGTH * ENCODER_SUBSAMPLING),
+            0
+        );
+    }
+
+    #[test]
+    fn test_offline_frame_offset_matches_elapsed_seconds() {
+        // The offset feeds `frame * SECONDS_PER_FRAME`, so it must round-trip
+        // to wall-clock position in the 16 kHz stream.
+        for chunk_index in 0..180 {
+            let samples = chunk_index * OFFLINE_CHUNK_SAMPLES;
+            let elapsed_s = samples as f64 / 16000.0;
+            let offset_s = offline_frame_offset(samples) as f64 * SECONDS_PER_FRAME;
+            assert!(
+                (offset_s - elapsed_s).abs() < 1e-9,
+                "chunk {chunk_index}: offset {offset_s}s vs elapsed {elapsed_s}s"
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_ort_intra_threads_defaults_to_one() {
+        assert_eq!(parse_ort_intra_threads(None), 1);
+        assert_eq!(parse_ort_intra_threads(Some("")), 1);
+        assert_eq!(parse_ort_intra_threads(Some("0")), 1);
+        assert_eq!(parse_ort_intra_threads(Some("not-a-number")), 1);
+    }
+
+    #[test]
+    fn test_parse_ort_intra_threads_accepts_positive_values() {
+        assert_eq!(parse_ort_intra_threads(Some("8")), 8);
+        assert_eq!(parse_ort_intra_threads(Some(" 12 ")), 12);
+    }
+
+    #[cfg(feature = "diarization")]
+    #[test]
+    fn test_parse_env_flag_accepts_common_boolean_values() {
+        assert!(parse_env_flag(None, true));
+        assert!(!parse_env_flag(None, false));
+        assert!(parse_env_flag(Some("1"), false));
+        assert!(parse_env_flag(Some("true"), false));
+        assert!(parse_env_flag(Some("YES"), false));
+        assert!(parse_env_flag(Some("on"), false));
+        assert!(!parse_env_flag(Some("0"), true));
+        assert!(!parse_env_flag(Some("false"), true));
+        assert!(!parse_env_flag(Some("NO"), true));
+        assert!(!parse_env_flag(Some("off"), true));
+        assert!(parse_env_flag(Some("garbage"), true));
+        assert!(!parse_env_flag(Some("garbage"), false));
     }
 
     // ---- Pool tests (B.7) ---------------------------------------------------
@@ -1377,6 +1821,124 @@ mod tests {
         // After the blocking task returns the item, the pool is full again.
         assert_eq!(pool.available(), 1);
         assert_eq!(item, "triplet");
+    }
+
+    #[tokio::test]
+    async fn test_run_blocking_returns_item_when_caller_stops_waiting() {
+        // axum drops the handler future when the client disconnects
+        // mid-inference. The item must still come back once the blocking
+        // work finishes; a checkin after `.await` leaked one slot per
+        // disconnect until checkout hung for everyone.
+        let pool = std::sync::Arc::new(Pool::new(vec![7u32]));
+        let guard = pool.checkout().await.expect("checkout");
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+
+        let caller = tokio::spawn(guard.run_blocking(move |item| {
+            let _ = started_tx.send(());
+            release_rx.recv().expect("release");
+            *item
+        }));
+        started_rx.await.expect("blocking task started");
+
+        // Client disconnect: the awaiting future is dropped mid-work.
+        caller.abort();
+        assert!(caller.await.expect_err("aborted").is_cancelled());
+        assert_eq!(pool.available(), 0, "item is still in use");
+
+        release_tx.send(()).expect("release");
+        let item = tokio::time::timeout(std::time::Duration::from_secs(5), pool.checkout())
+            .await
+            .expect("slot leaked: checkout never resolved")
+            .expect("checkout");
+        assert_eq!(*item, 7);
+    }
+
+    #[tokio::test]
+    async fn test_checkin_skips_waiter_that_gave_up() {
+        // The REST handler wraps checkout in a timeout and clients
+        // disconnect while queued. Their waiter entry stays in the queue;
+        // checkin used to hand the item to it, losing the item for good.
+        let pool = Pool::new(vec![1u32]);
+        let primary = pool.checkout().await.expect("checkout");
+
+        let gave_up =
+            tokio::time::timeout(std::time::Duration::from_millis(50), pool.checkout()).await;
+        assert!(gave_up.is_err(), "pool is empty, the waiter must time out");
+
+        drop(primary);
+        assert_eq!(pool.available(), 1, "item went to the dead waiter");
+    }
+
+    #[tokio::test]
+    async fn test_checkout_dropped_after_item_sent_returns_it() {
+        // The item is sent to a queued waiter, but its future is dropped
+        // (timeout fires) before it is polled again.
+        let pool = Pool::new(vec![1u32]);
+        let primary = pool.checkout().await.expect("checkout");
+
+        let mut waiting = Box::pin(pool.checkout());
+        let first_poll =
+            tokio::time::timeout(std::time::Duration::from_millis(10), &mut waiting).await;
+        assert!(first_poll.is_err(), "waiter must be queued");
+
+        drop(primary); // sent into the queued waiter's channel
+        drop(waiting);
+        assert_eq!(pool.available(), 1, "item died with the dropped waiter");
+    }
+
+    #[tokio::test]
+    async fn test_waiters_after_dead_ones_still_get_items() {
+        let pool = std::sync::Arc::new(Pool::new(vec![1u32]));
+        let primary = pool.checkout().await.expect("checkout");
+
+        let gave_up =
+            tokio::time::timeout(std::time::Duration::from_millis(20), pool.checkout()).await;
+        assert!(gave_up.is_err());
+        let live = tokio::spawn({
+            let pool = pool.clone();
+            async move { pool.checkout().await.map(|g| *g) }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        drop(primary);
+        let got = tokio::time::timeout(std::time::Duration::from_secs(5), live)
+            .await
+            .expect("live waiter never woke")
+            .expect("join")
+            .expect("checkout");
+        assert_eq!(got, 1);
+    }
+
+    #[tokio::test]
+    async fn test_run_blocking_returns_item_after_panic() {
+        let pool = Pool::new(vec![1u32]);
+        let guard = pool.checkout().await.expect("checkout");
+
+        let result = guard
+            .run_blocking(|_item| -> u32 { panic!("synthetic inference panic") })
+            .await;
+
+        assert!(matches!(result, Err(BlockingTaskError::Panicked)));
+        assert_eq!(pool.available(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_run_blocking_passes_result_and_mutations() {
+        let pool = Pool::new(vec![1u32]);
+        let guard = pool.checkout().await.expect("checkout");
+
+        let result = guard
+            .run_blocking(|item| {
+                *item += 1;
+                *item * 10
+            })
+            .await
+            .expect("run");
+
+        assert_eq!(result, 20);
+        let item = pool.checkout().await.expect("checkout");
+        assert_eq!(*item, 2, "mutations made inside the closure are kept");
     }
 
     #[tokio::test]
