@@ -85,6 +85,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   has one (WAV, FLAC, MP3 with a Xing/Info header) and says "at least" either
   way.
 
+### Removed
+
+- **CI builds for platforms this fork does not ship.** CI now builds the
+  production Docker image instead of compiling the `coreml` (macOS), `cuda` and
+  `diarization` feature sets; the Android FFI, binary release and Homebrew
+  workflows and the cargo-semver-checks job (it compared against the upstream
+  `gigastt` on crates.io) are gone.
+
+### Security
+
+- **Dependencies updated for RustSec advisories published since the lockfile
+  was made:** `rustls` 0.23.46, `rustls-webpki` 0.103.17, `webpki-root-certs`
+  1.0.12, `h2` 0.4.21, `tokio` 1.54.1, `openssl` 0.10.82, `url` 2.5.9,
+  `anyhow` 1.0.105, `quinn-proto` 0.11.19, `quinn-udp` 0.5.16, `rustix` 1.1.6,
+  and the yanked `spin` 0.9.8 / `der` 0.8.0 replaced with
+  0.9.9 / 0.8.3 (plus what `rustls` pulled in: `aws-lc-rs` 1.19.0,
+  `aws-lc-sys` 0.47.0). Targeted `cargo update -p` within the existing
+  requirements; `cargo deny check` is clean again.
+- **`ort` is pinned to `=2.0.0-rc.12`.** A caret requirement on a pre-release
+  lets Cargo pick any later `rc`, and rc.15 changed `Session::builder`, so a
+  build without `Cargo.lock` (`cargo install`) no longer compiled.
+
 ## [1.0.1] - 2026-05-06
 
 ### Changed

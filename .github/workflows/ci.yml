@@ -62,62 +62,20 @@ jobs:
       - uses: taiki-e/install-action@nextest
       - run: cargo nextest run --retries 2
 
-  build-coreml:
-    runs-on: macos-14
-    name: Build (CoreML)
-    steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: arduino/setup-protoc@v3
-        with:
-          version: '29.x'
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
-      - uses: actions/cache@v5
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-      - run: cargo build --release --features coreml
-
-  build-cuda:
+  # The only artifact this fork ships is the CPU image from `Dockerfile`
+  # (default features: server + diarization, ONNX Runtime from NuGet). The
+  # upstream per-platform builds — CoreML on macOS, CUDA, Android FFI — and the
+  # binary release / Homebrew workflows were dropped.
+  docker:
     runs-on: ubuntu-latest
-    name: Build (CUDA)
+    name: Docker image
     steps:
       - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: arduino/setup-protoc@v3
-        with:
-          version: '29.x'
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
-      - uses: actions/cache@v5
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-      - run: cargo build --release --features cuda
-
-  build-diarization:
-    runs-on: ubuntu-latest
-    name: Build (Diarization)
-    steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: arduino/setup-protoc@v3
-        with:
-          version: '29.x'
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
-      - uses: actions/cache@v5
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-      - run: cargo build --release --features diarization
+      - run: docker build --pull -t gigastt:ci .
+      - name: Binary starts in the runtime image
+        run: |
+          docker run --rm gigastt:ci --version
+          docker run --rm gigastt:ci serve --help > /dev/null
 
   e2e-tests:
     # Only run on main push — PRs get fast feedback from unit tests + clippy
@@ -154,25 +112,11 @@ jobs:
         run: cargo test --test e2e_rest --test e2e_ws --test e2e_errors --test e2e_shutdown -- --ignored --test-threads=1
         timeout-minutes: 30
 
-  semver:
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    name: Semver Checks
-    steps:
-      - uses: actions/checkout@v6
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: arduino/setup-protoc@v3
-        with:
-          version: '29.x'
-          repo-token: ${{ secrets.GITHUB_TOKEN }}
-      - uses: actions/cache@v5
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-      - uses: obi1kenobi/cargo-semver-checks-action@v2
+  # Semver Checks (cargo-semver-checks) was removed. It compared this crate with
+  # `gigastt` on crates.io — the upstream project, which this fork does not
+  # publish to (crates.io is at 2.x, the fork at 1.0.1) — and built both sides
+  # without Cargo.lock. To gate the library API of the fork, bring it back with
+  # `baseline-rev: ${{ github.event.pull_request.base.sha }}`.
 
   coverage:
     if: github.ref == 'refs/heads/main' && github.event_name == 'push'
