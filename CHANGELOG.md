@@ -30,6 +30,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Docker image: ONNX Runtime from NuGet.** The `microsoft/onnxruntime`
+  GitHub repository answers 404 since late November 2026, and with it the
+  release archive the builder downloaded, so `docker build` failed. The
+  builder now takes `libonnxruntime.so` 1.24.2 from the official
+  `Microsoft.ML.OnnxRuntime` NuGet package (the same file byte for byte) and
+  checks the package against a pinned SHA-256 (`ORT_ARCHIVE_SHA256`).
+  `ORT_ARCHIVE_URL` still points at a mirror, serving either the `.nupkg` or a
+  release-style `.tgz`.
 - **`--body-limit-bytes` default raised 50 MiB → 256 MiB.** Covers an hour of
   compressed audio (320 kbps ≈ 137 MiB) or 16 kHz mono WAV (≈ 110 MiB).
   Uncompressed 48 kHz stereo (≈ 659 MiB/hour) is deliberately not covered.

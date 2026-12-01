@@ -267,6 +267,17 @@ docker run -p 127.0.0.1:9876:9876 gigastt
 
 This publishes port 9876 inside the container to `127.0.0.1:9876` on the host. The proxy (on the host or in another container) connects via the loopback interface.
 
+**ONNX Runtime in the image.** The builder links against the official Microsoft build of ONNX Runtime `1.24.2`, taken from the `Microsoft.ML.OnnxRuntime` package on NuGet (`api.nuget.org`) and checked against a pinned SHA-256 — the build fails on a mismatch. It used to come from the GitHub release archive, which disappeared together with the `microsoft/onnxruntime` repository in November 2026; the library inside is the same file. Where NuGet is not reachable, serve the package (or a release-style `.tgz` with `lib/libonnxruntime.so*`) from a mirror and pass its checksum:
+
+```sh
+docker build \
+  --build-arg ORT_ARCHIVE_URL=https://mirror.example/microsoft.ml.onnxruntime.1.24.2.nupkg \
+  --build-arg ORT_ARCHIVE_SHA256=<sha256 of that file> \
+  -t gigastt .
+```
+
+A different `ORT_VERSION` also needs its own `ORT_ARCHIVE_SHA256`.
+
 **Multi-container setup (docker-compose):**
 
 ```yaml
