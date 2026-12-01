@@ -101,6 +101,17 @@ enum Commands {
         #[arg(long, env = "GIGASTT_MAX_CONCURRENT_UPLOADS", default_value_t = 0)]
         max_concurrent_uploads: usize,
 
+        /// Speakers the file-transcription diarization (`/v1/transcribe*`)
+        /// assumes. Default 2 — a phone call. `0` restores polyvoice's
+        /// automatic threshold clustering, which splits telephone audio into a
+        /// dozen "speakers". WebSocket streaming diarization is not affected.
+        #[arg(
+            long,
+            env = "GIGASTT_DIARIZATION_NUM_SPEAKERS",
+            default_value_t = gigastt::inference::speakers::DEFAULT_NUM_SPEAKERS
+        )]
+        diarization_num_speakers: usize,
+
         /// Per-IP rate limit — requests per minute. 0 = off (default).
         #[arg(long, env = "GIGASTT_RATE_LIMIT_PER_MINUTE", default_value_t = 0)]
         rate_limit_per_minute: u32,
@@ -325,6 +336,7 @@ async fn main() -> anyhow::Result<()> {
             max_audio_duration_s,
             max_inference_secs,
             max_concurrent_uploads,
+            diarization_num_speakers,
             skip_quantize,
             trust_proxy,
         } => {
@@ -343,7 +355,18 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
             ensure_int8_encoder(&model_dir, skip_quantize)?;
-            let engine = inference::Engine::load_with_pool_size(&model_dir, pool_size)?;
+            #[cfg_attr(not(feature = "diarization"), allow(unused_mut))]
+            let mut engine = inference::Engine::load_with_pool_size(&model_dir, pool_size)?;
+            #[cfg(feature = "diarization")]
+            {
+                engine.set_diarization_num_speakers(diarization_num_speakers);
+                tracing::info!(
+                    num_speakers = engine.diarization_num_speakers(),
+                    "File diarization speakers (0 = automatic)"
+                );
+            }
+            #[cfg(not(feature = "diarization"))]
+            let _ = diarization_num_speakers;
             log_rss();
             let config = ServerConfig {
                 port,

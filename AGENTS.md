@@ -316,6 +316,7 @@ All CLI flags have corresponding env vars:
 | `GIGASTT_MAX_AUDIO_DURATION_S` | `--max-audio-duration-s` | 3900 |
 | `GIGASTT_MAX_INFERENCE_SECS` | `--max-inference-secs` | 1800 |
 | `GIGASTT_MAX_CONCURRENT_UPLOADS` | `--max-concurrent-uploads` | 0 |
+| `GIGASTT_DIARIZATION_NUM_SPEAKERS` | `--diarization-num-speakers` | 2 |
 | `GIGASTT_POOL_CHECKOUT_TIMEOUT_SECS` | `--pool-checkout-timeout-secs` | 300 |
 | `GIGASTT_RATE_LIMIT_PER_MINUTE` | `--rate-limit-per-minute` | 0 |
 | `GIGASTT_RATE_LIMIT_BURST` | `--rate-limit-burst` | 10 |

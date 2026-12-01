@@ -55,6 +55,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **File diarization split a two-party phone call into 4–20 speakers.**
+  polyvoice's `OfflineDiarizer` clusters greedily by a similarity threshold,
+  embeds silence and hold music, and has no cap on the number of speakers.
+  File transcription now assumes `--diarization-num-speakers` /
+  `GIGASTT_DIARIZATION_NUM_SPEAKERS` speakers (default 2; `0` restores the
+  old behaviour): energy VAD joined with the recognised words, 3 s windows,
+  embeddings centred on the recording's mean (both parties share the line,
+  which on raw embeddings outweighs the difference between the voices),
+  average-linkage clustering cut at two large clusters, Viterbi smoothing so
+  turns change at pauses. Every word gets a label. On ten telephone calls
+  (8 kHz): always 2 speakers, words attributed to the right party
+  0.77 → 0.95 against a manual markup, one-or-two-word turns 39 % → 4 %,
+  speaker changes at a pause 55 % → 73 %; diarization of an hour 215 s →
+  163 s. WebSocket streaming diarization is unchanged.
 - **Decode no longer buffers the whole file at its source sample rate.**
   Resampling now runs in fixed 32 KiB windows during the packet loop, so only
   the 16 kHz result is held whole. Peak memory for an hour of 48 kHz stereo
